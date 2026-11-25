@@ -25,7 +25,7 @@ const SUMMARY: Record<string, (n: number) => string> = {
 };
 
 type Row = { id: number; event: string; ref: string; title: string; body: string; url: string; tag: string };
-type Sub = { id: number; endpoint: string; p256dh: string; auth: string; events: string[]; failed_count: number };
+type Sub = { id: number; endpoint: string; p256dh: string; auth: string; events: string[]; failed_count: number; founder?: string | null };
 type Msg = { title: string; body: string; url: string; tag: string; event: string };
 
 function cors(req: Request) {
@@ -73,9 +73,21 @@ async function deliver(subs: Sub[], m: Msg): Promise<{ ok: number; gone: number;
 }
 
 async function liveSubs(event: string): Promise<Sub[]> {
-  const { data, error } = await sb.from("push_subs").select("id,endpoint,p256dh,auth,events,failed_count").is("disabled_at", null).contains("events", [event]);
+  const { data, error } = await sb.from("push_subs").select("id,endpoint,p256dh,auth,events,failed_count,founder").is("disabled_at", null).contains("events", [event]);
   if (error) throw error;
   return (data ?? []) as Sub[];
+}
+
+// 11-26 BENAS "15-minute rule": a founder who wrote in the Claude chat in the last 15 min gets no phone push (the item
+// shows in the chat instead). Money always goes. If the presence read fails, nothing is skipped (fail open = no lost alerts).
+const QUIET_MIN = 15;
+async function activeFounders(): Promise<Set<string>> {
+  try {
+    const since = new Date(Date.now() - QUIET_MIN * 60_000).toISOString();
+    const { data, error } = await sb.from("founder_presence").select("founder").gte("last_active_at", since);
+    if (error) return new Set();
+    return new Set((data ?? []).map((r: { founder: string }) => r.founder));
+  } catch { return new Set(); }
 }
 
 async function drain(): Promise<Record<string, number>> {
@@ -88,8 +100,11 @@ async function drain(): Promise<Record<string, number>> {
   for (const [event, list] of byEvent) {
     const ids = list.map((r) => r.id);
     try {
-      const subs = await liveSubs(event);
-      if (!subs.length) { await sb.from("push_outbox").update({ status: "skipped", detail: "no device has this event on" }).in("id", ids); stat.skipped += ids.length; continue; }
+      const all = await liveSubs(event);
+      if (!all.length) { await sb.from("push_outbox").update({ status: "skipped", detail: "no device has this event on" }).in("id", ids); stat.skipped += ids.length; continue; }
+      const active = event === "money" ? new Set<string>() : await activeFounders();
+      const subs = all.filter((s) => !(s.founder && active.has(s.founder)));
+      if (!subs.length) { await sb.from("push_outbox").update({ status: "skipped", detail: `founder active in chat (${[...active].join(", ")})` }).in("id", ids); stat.skipped += ids.length; continue; }
       const msgs: Msg[] = list.length > 3
         ? [{ title: (SUMMARY[event] ?? ((n: number) => `${n} new alerts`))(list.length), body: "Tap to open the CRM", url: list[0].url.split("&")[0], tag: `${event}:summary`, event }]
         : list.map((r) => ({ title: r.title, body: r.body, url: r.url, tag: r.tag, event }));
