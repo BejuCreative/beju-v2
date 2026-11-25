@@ -88,6 +88,7 @@ async function build() {
     return x;
   };
   const unknown: any[] = [];
+  let payouts_since = "";
   for (const p of payouts.slice().sort((a: any, b: any) => a.arrival_date - b.arrival_date || a.created - b.created)) {
     const dest = String(p.destination || ""), hit = Object.keys(BANKS).find((k) => dest.endsWith(k));
     const amt = p.amount / 100, c = String(p.currency).toUpperCase(), d = day(p.arrival_date);
@@ -96,17 +97,18 @@ async function build() {
       continue;
     }
     const b = BANKS[hit], f = F(b.who);
-    if (p.created < START) {                                // before tracking: shown on the bank line, not in any total
-      if (p.status === "paid") { const x = bankRow(f, b), bf = x.before; bf.amount += amt; bf.eur += eur(amt, c); bf.count++; bf.from = bf.from && bf.from < d ? bf.from : d; bf.to = bf.to && bf.to > d ? bf.to : d; }
-      continue;
-    }
+    // 11-26 SIMAS ("seb bank witdrawed money … supposed to be around 400$ difference"): payouts before START (Aug, all to his SEB) COUNT in the
+    // founder + bank totals. They stay out of the monthly money table, which starts at START like the income.
+    const early = p.created < START;
+    if (early && p.status !== "paid") continue;
     if (p.status === "pending" || p.status === "in_transit") {
       f.on_the_way.push({ date: d, amount: amt, currency: c, bank: b.bank, status: p.status });
       continue;
     }
     if (p.status !== "paid") continue;                     // failed / canceled never landed
     const e = eur(amt, c), x = bankRow(f, b), thisM = d.slice(0, 7) === ym;
-    m(d.slice(0, 7)).paid_out += e;
+    if (!early) m(d.slice(0, 7)).paid_out += e;
+    if (!payouts_since || d < payouts_since) payouts_since = d;
     f.all_time_eur += e; f.count++; f.all_time[c] = (f.all_time[c] || 0) + amt;
     x.all_time += amt; x.all_time_eur += e; x.count++;
     if (thisM) { f.month_eur += e; f.month[c] = (f.month[c] || 0) + amt; x.month += amt; x.month_eur += e; }
@@ -138,7 +140,7 @@ async function build() {
   const available = byCur(bal.available), pending = byCur(bal.pending), dates = Object.keys(pend).sort();
 
   return {
-    version: 1, source: "Stripe API (finance-sync, server)", generated_at: now.toISOString(), today, fx_usd_eur: fx, since: "2026-09-01",
+    version: 1, source: "Stripe API (finance-sync, server)", generated_at: now.toISOString(), today, fx_usd_eur: fx, since: "2026-09-01", payouts_since,
     months, all_time: { income: r2(all_time.income), fees: r2(all_time.fees), paid_out: r2(all_time.paid_out) },
     stripe: { available, pending, available_eur: toEur(available), pending_eur: toEur(pending),
       pending_by_date: dates.map((d) => ({ date: d, ...pend[d] })), next_pending_date: dates[0] || null },
