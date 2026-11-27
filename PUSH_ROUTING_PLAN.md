@@ -54,3 +54,9 @@ Rows already in push_outbox with a founder just get sent to everyone by the old 
 - push-send: `cd /Users/benas/beju-build/push-route && deno test supabase/functions/push-send/route_test.ts` -> 9 passed, 0 failed.
 - Types: `deno check supabase/functions/push-send/index.ts supabase/functions/crm-api/index.ts` -> clean.
 - Not tested: a real Web Push send, the live DB, the crm-api HTTP path (validation is covered by deno check + read-through only).
+
+## Workshop review (11-27)
+- Diffed the three recreated functions against their only source (crm_approvals1.sql): the changes are limited to the push_outbox insert (+ founder column) and the 3 extra `returning` fields in approvals_remind. Nothing else moved.
+- Re-ran: pgtest/push_routing_test.mjs → ALL PASS (16/16); deno test route_test.ts → 9 passed, 0 failed.
+- BEFORE APPLY (Benas's typed go): compare the LIVE definitions of push_on_approval / push_on_draft / approvals_remind (`select pg_get_functiondef('public.<fn>'::regproc)`) with crm_approvals1.sql. If live differs (someone patched it in place), merge that change into crm_push3.sql first.
+- Behaviour notes: a routed push whose founder has no live device is 'skipped' (no fallback to the other founder; the item still shows in the CRM Approvals tab). Rows with founder null behave exactly as today.
