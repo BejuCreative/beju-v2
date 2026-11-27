@@ -11,6 +11,7 @@
 // ops mailbox when setting it), plus the existing CRON_SECRET. SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.4";
 import webpush from "npm:web-push@3.6.7";
+import { pickSubs } from "./route.ts";
 
 const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
   { global: { headers: { "x-actor": "push-send", "x-source": "cron" } }, auth: { persistSession: false } });
@@ -24,7 +25,7 @@ const SUMMARY: Record<string, (n: number) => string> = {
   approval: (n) => `${n} things need your OK`,   // 11-25: crm_approvals1.sql (decisions + reply drafts waiting for a founder)
 };
 
-type Row = { id: number; event: string; ref: string; title: string; body: string; url: string; tag: string };
+type Row = { id: number; event: string; ref: string; title: string; body: string; url: string; tag: string; founder?: string | null };   // founder = routing target (crm_push3.sql), null = every device
 type Sub = { id: number; endpoint: string; p256dh: string; auth: string; events: string[]; failed_count: number; founder?: string | null };
 type Msg = { title: string; body: string; url: string; tag: string; event: string };
 
@@ -95,18 +96,20 @@ async function drain(): Promise<Record<string, number>> {
   if (error) throw error;
   const rows = (data ?? []) as Row[];
   const stat = { claimed: rows.length, sent: 0, skipped: 0, failed: 0 };
-  const byEvent = new Map<string, Row[]>();
-  for (const r of rows) (byEvent.get(r.event) ?? byEvent.set(r.event, []).get(r.event)!).push(r);
-  for (const [event, list] of byEvent) {
+  // 11-27 routing: group by (event, target founder), so a routed row never lands in another founder's summary push
+  const groups = new Map<string, Row[]>();
+  for (const r of rows) { const k = `${r.event}|${r.founder ?? ""}`; (groups.get(k) ?? groups.set(k, []).get(k)!).push(r); }
+  for (const list of groups.values()) {
+    const event = list[0].event, target = list[0].founder ?? null;
     const ids = list.map((r) => r.id);
     try {
       const all = await liveSubs(event);
-      if (!all.length) { await sb.from("push_outbox").update({ status: "skipped", detail: "no device has this event on" }).in("id", ids); stat.skipped += ids.length; continue; }
       const active = event === "money" ? new Set<string>() : await activeFounders();
-      const subs = all.filter((s) => !(s.founder && active.has(s.founder)));
-      if (!subs.length) { await sb.from("push_outbox").update({ status: "skipped", detail: `founder active in chat (${[...active].join(", ")})` }).in("id", ids); stat.skipped += ids.length; continue; }
+      const pick = pickSubs(all, event, target, active);   // money: every device; routed: only that founder's; 15-min rule inside
+      if (!pick.subs.length) { await sb.from("push_outbox").update({ status: "skipped", detail: pick.reason ?? "no device" }).in("id", ids); stat.skipped += ids.length; continue; }
+      const subs = pick.subs;
       const msgs: Msg[] = list.length > 3
-        ? [{ title: (SUMMARY[event] ?? ((n: number) => `${n} new alerts`))(list.length), body: "Tap to open the CRM", url: list[0].url.split("&")[0], tag: `${event}:summary`, event }]
+        ? [{ title: (SUMMARY[event] ?? ((n: number) => `${n} new alerts`))(list.length), body: "Tap to open the CRM", url: list[0].url.split("&")[0], tag: `${event}:summary${target ? ":" + target.toLowerCase() : ""}`, event }]
         : list.map((r) => ({ title: r.title, body: r.body, url: r.url, tag: r.tag, event }));
       let ok = 0, fail = 0, last = "";
       for (const m of msgs) { const d = await deliver(subs, m); ok += d.ok; fail += d.fail + d.gone; if (d.last) last = d.last; }

@@ -52,6 +52,10 @@ function oneOf(v: string | null, allowed: string[], k: string) {
   if (v !== null && !allowed.includes(v)) bad(`${k} must be one of: ${allowed.join(", ")}`);
   return v;
 }
+// crm_push3.sql: which founder must act ('Benas' | 'Simas'); absent = either founder (null) = every device gets the push
+function needsFounder(a: any): string | null {
+  return oneOf(str(a, "needs_founder", { max: 10 }), ["Benas", "Simas"], "needs_founder");
+}
 function intId(a: any, k = "id") {
   const n = Number(a?.[k]);
   if (!Number.isInteger(n) || n <= 0) bad(`${k} must be a positive whole number`);
@@ -282,7 +286,8 @@ const ACTIONS: Record<string, (a: any, actor: string, db: DB) => Promise<unknown
   // ---- founder approvals (crm_drafts1.sql; BENAS 11-21 lane 3: big deals + scopes, client problems, new terms, big names)
   // A Claude can only CREATE a pending draft and read the list. Approving is a founder action in the CRM (is_admin + MFA);
   // the plain draft-sender sends only the exact approved text, and only if the thread hasn't moved since reply_to_id.
-  async draft_create(a, actor, db) {   // {lead, inbox, reply_to_id, to, cc?, lead_last, category, reason, body, warnings?}
+  async draft_create(a, actor, db) {   // {lead, inbox, reply_to_id, to, cc?, lead_last, category, reason, body, warnings?, needs_founder?}
+    const needs_founder = needsFounder(a);
     const inbox = email(a, "inbox")!;
     if (!/@([a-z0-9-]+\.)*[a-z0-9-]*beju[a-z0-9-]*\.(com|org|digital|net|co|io)$/i.test(inbox)) bad("inbox must be one of our sending inboxes");
     const reply_to_id = str(a, "reply_to_id", { req: true, max: 80 })!;
@@ -299,8 +304,9 @@ const ACTIONS: Record<string, (a: any, actor: string, db: DB) => Promise<unknown
     const body = { lead_email: email(a, "lead")!, inbox, reply_to_id, to_email: email(a, "to")!, cc_list: cc,
       lead_last_snippet: str(a, "lead_last", { req: true, max: 1000 }),
       category: oneOf(str(a, "category", { req: true, max: 20 }), ["big_deal", "client_problem", "new_terms", "big_name", "other"], "category"),
-      reason: str(a, "reason", { req: true, max: 500 }), warnings, body: str(a, "body", { req: true, max: 8000 })!, created_by: actor };
-    return (await must<any[]>(db.from("drafts").insert(body).select("id,lead_email,inbox,to_email,cc_list,category,status,created_at")))[0];
+      reason: str(a, "reason", { req: true, max: 500 }), warnings, body: str(a, "body", { req: true, max: 8000 })!, created_by: actor,
+      ...(needs_founder ? { needs_founder } : {}) };
+    return (await must<any[]>(db.from("drafts").insert(body).select("id,lead_email,inbox,to_email,cc_list,category,status,needs_founder,created_at")))[0];
   },
   async drafts(a, _actor, db) {   // {all?}: waiting drafts (pending / held / approved); all=true adds the last 50 decided
     if (!a?.all) return await must(db.from("drafts_waiting").select("*"));
@@ -310,13 +316,15 @@ const ACTIONS: Record<string, (a: any, actor: string, db: DB) => Promise<unknown
   // ---- the one approvals queue (crm_approvals1.sql; BENAS 11-25): either Claude asks for an OK, either founder decides in the CRM
   // Approvals tab, the asking Claude reads the answer (approval_get / approvals) and acts, then marks it done. A Claude can never
   // decide: founders answer through approval_decide() in the CRM (2-step login). Only the two ops Claudes' keys may ask.
-  async approval_add(a, actor, db) {   // {kind, title, why?, recommendation?, body?, lead?, client?, inbox?, draft_id?, links?, urgency?, needs_both?}
+  async approval_add(a, actor, db) {   // {kind, title, why?, recommendation?, body?, lead?, client?, inbox?, draft_id?, links?, urgency?, needs_both?, needs_founder?}
     if (!APPROVERS.includes(actor)) throw new Bad(403, "only benas-claude and simas-claude can ask for an approval");
     const kind = oneOf(str(a, "kind", { req: true, max: 10 }), ["email", "decision"], "kind")!;
     const title = str(a, "title", { req: true, max: 200 })!;
     const draft_id = a?.draft_id === undefined || a?.draft_id === null || a?.draft_id === "" ? null : intId(a, "draft_id");
     const needs_both = a?.needs_both === true;
     if (a?.needs_both !== undefined && typeof a.needs_both !== "boolean") bad("needs_both must be true or false");
+    const needs_founder = needsFounder(a);
+    if (needs_founder && needs_both) bad("needs_founder can't be used with needs_both: needs_both goes to both founders");
     if (draft_id !== null && kind !== "email") bad("draft_id goes with kind 'email'");
     if (draft_id !== null && needs_both) bad("needs_both can't be used on an email draft: the draft flow takes one founder's approval");
     const text = str(a, "body", { max: 8000 });
@@ -337,7 +345,8 @@ const ACTIONS: Record<string, (a: any, actor: string, db: DB) => Promise<unknown
     }
     const row = { kind, title, why: str(a, "why", { max: 2000 }), recommendation: str(a, "recommendation", { max: 2000 }), body: text,
       lead_email: email(a, "lead", false), client_name: str(a, "client", { max: 200 }), inbox: email(a, "inbox", false), draft_id, links,
-      requested_by: actor, urgency: oneOf(str(a, "urgency", { max: 10 }), ["money", "client", "routine"], "urgency") ?? "routine", needs_both };
+      requested_by: actor, urgency: oneOf(str(a, "urgency", { max: 10 }), ["money", "client", "routine"], "urgency") ?? "routine", needs_both,
+      ...(needs_founder ? { needs_founder } : {}) };
     // a retry of the same ask returns the open one instead of a second card
     const open = await must<any[]>(db.from("approvals").select("*").eq("requested_by", actor).eq("title", title).in("status", ["pending", "held"]).limit(1));
     if (open.length) return { ...open[0], duplicate: true };
