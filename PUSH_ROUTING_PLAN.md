@@ -60,3 +60,10 @@ Rows already in push_outbox with a founder just get sent to everyone by the old 
 - Re-ran: pgtest/push_routing_test.mjs → ALL PASS (16/16); deno test route_test.ts → 9 passed, 0 failed.
 - BEFORE APPLY (Benas's typed go): compare the LIVE definitions of push_on_approval / push_on_draft / approvals_remind (`select pg_get_functiondef('public.<fn>'::regproc)`) with crm_approvals1.sql. If live differs (someone patched it in place), merge that change into crm_push3.sql first.
 - Behaviour notes: a routed push whose founder has no live device is 'skipped' (no fallback to the other founder; the item still shows in the CRM Approvals tab). Rows with founder null behave exactly as today.
+
+## APPLIED 11-27 (Benas's typed go in the Workshop chat: "Yes, apply W4 now"; Simas's Claude reviewed)
+- Pre-check: live push_on_approval / push_on_draft / approvals_remind == crm_approvals1.sql (normalized), twice (also after Simas's 21:34 push_on_reply_task change, which W4 doesn't touch).
+- crm_push3.sql applied ~21:1x UTC: verified 3 columns, 4 constraints, push_target(), 3 triggers using it.
+- push-send v4 (21:19:10 UTC): live == branch (index.ts + route.ts). Next cron run 21:20:03: 200 ok.
+- crm-api v19 (21:19:21 UTC): the live code was NEWER than this branch's base (v12 sample/delivery actions from another branch), so the needs_founder edits were hand-applied onto the downloaded live file (deno check clean, 19 changed lines) and that file is committed here. Live == committed.
+- Smoke: approval_add needs_founder+needs_both → 400; needs_founder 'Bob' → 400; needs_founder 'Benas' → approval #17, push_outbox #1175 founder='Benas' (marked skipped before sending), approval #17 cancelled.
