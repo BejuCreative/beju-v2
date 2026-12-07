@@ -1,0 +1,20 @@
+-- restores anon write grants revoked 12-07 harden
+grant UPDATE on public.client_items to anon;
+grant DELETE, INSERT, UPDATE on public.client_notes to anon;
+grant DELETE, INSERT, UPDATE on public.clients to anon;
+grant DELETE, INSERT, UPDATE on public.crm_notes to anon;
+grant INSERT, UPDATE on public.founder_tasks to anon;
+grant UPDATE on public.link_suggestions to anon;
+grant UPDATE on public.our_posts to anon;
+grant DELETE, INSERT, UPDATE on public.partner_items to anon;
+grant DELETE, INSERT, UPDATE on public.partners to anon;
+grant UPDATE on public.pipeline to anon;
+grant DELETE, INSERT, UPDATE on public.promises to anon;
+grant INSERT on public.purchases to anon;
+grant DELETE, INSERT, UPDATE on public.referrals to anon;
+grant DELETE, INSERT, UPDATE on public.reply_dismissals to anon;
+grant INSERT, UPDATE on public.scope_items to anon;
+grant INSERT on public.stage_log to anon;
+grant DELETE, INSERT, UPDATE on public.thread_claims to anon;
+grant INSERT, UPDATE on public.video_notes to anon;
+grant INSERT, UPDATE on public.videos to anon;

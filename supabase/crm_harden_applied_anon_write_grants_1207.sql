@@ -1,0 +1,20 @@
+-- 12-07 harden: anon write grants that no RLS policy allows (all write policies need is_admin + aal2)
+revoke UPDATE on public.client_items from anon;
+revoke DELETE, INSERT, UPDATE on public.client_notes from anon;
+revoke DELETE, INSERT, UPDATE on public.clients from anon;
+revoke DELETE, INSERT, UPDATE on public.crm_notes from anon;
+revoke INSERT, UPDATE on public.founder_tasks from anon;
+revoke UPDATE on public.link_suggestions from anon;
+revoke UPDATE on public.our_posts from anon;
+revoke DELETE, INSERT, UPDATE on public.partner_items from anon;
+revoke DELETE, INSERT, UPDATE on public.partners from anon;
+revoke UPDATE on public.pipeline from anon;
+revoke DELETE, INSERT, UPDATE on public.promises from anon;
+revoke INSERT on public.purchases from anon;
+revoke DELETE, INSERT, UPDATE on public.referrals from anon;
+revoke DELETE, INSERT, UPDATE on public.reply_dismissals from anon;
+revoke INSERT, UPDATE on public.scope_items from anon;
+revoke INSERT on public.stage_log from anon;
+revoke DELETE, INSERT, UPDATE on public.thread_claims from anon;
+revoke INSERT, UPDATE on public.video_notes from anon;
+revoke INSERT, UPDATE on public.videos from anon;

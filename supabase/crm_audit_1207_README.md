@@ -5,3 +5,5 @@ Applied to the live DB on 2026-12-07. They REPLACE older definitions in this fol
 - crm_audit_v_perf_client_list_1207.sql: Ben Kump MRR ($900 per 2 months = $450/mo).
 Do NOT re-apply an older policy/grant/view file after these: it undoes the speed and MRR fixes. Rollbacks: crm_audit_rollback_*.sql.
 Full change log: Beju Dashboard/scripts/data/work/crm_audit_1207/FIXES.md
+
+- 12-07 later (harden pass): crm_harden_*.sql = 19 more anon write grants revoked (live). Rollback: crm_harden_rollback_anon_write_grants_1207.sql. Do not re-apply older grant files.
