@@ -15,6 +15,16 @@ const YT = Deno.env.get("YOUTUBE_API_KEY") || "";
 let DAY = new Date().toISOString().slice(0, 10);   // set again on every request (a warm instance can outlive the day)
 let UNITS = 0;                                     // YouTube API calls of this run (1 quota unit each)
 const NOW = () => new Date().toISOString();
+// 12-10: .slice(0, 300) on a caption cut an emoji in half (a lone UTF-16 surrogate) and PostgREST rejected the whole batch:
+// "client_posts: invalid input syntax for type json". Cut outside a surrogate pair; log which post/field had to be fixed.
+const CUT: string[] = [];                          // reset on every request
+function clip(s: string | null | undefined, n: number, where: string) {
+  const raw = (s || "").slice(0, n);
+  let t = /[\ud800-\udbff]$/.test(raw) ? raw.slice(0, -1) : raw;   // the cut fell inside an emoji
+  t = (t as any).toWellFormed?.() ?? t;                                 // any other lone surrogate -> U+FFFD
+  if (t !== raw) { CUT.push(where); console.warn(`perf-sync: fixed broken unicode in ${where}`); }
+  return t;
+}
 
 function isoDur(s: string): number {
   const m = /P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/.exec(s || "") || [];
@@ -30,12 +40,18 @@ async function yt(path: string, p: Record<string, string>) {
 async function up(table: string, rows: any[], onConflict: string) {
   for (let i = 0; i < rows.length; i += 500) {
     const { error } = await sb.from(table).upsert(rows.slice(i, i + 500), { onConflict });
-    if (error) throw new Error(`${table}: ${error.message}`);
+    if (error) {                                   // 12-10: name the row that broke the batch (one by one, stop at the first bad one)
+      let bad = "";
+      for (const r of rows.slice(i, i + 500)) {
+        if ((await sb.from(table).upsert([r], { onConflict })).error) { bad = ` (first bad row: ${r.platform ?? ""} ${r.post_id ?? r.name ?? ""})`; break; }
+      }
+      throw new Error(`${table}: ${error.message}${bad}`);
+    }
   }
 }
 function postRow(v: any, email: string) {
   const d = isoDur(v.contentDetails?.duration), st = v.statistics || {};
-  return { platform: "youtube", post_id: v.id, email, title: (v.snippet?.title || "").slice(0, 300),
+  return { platform: "youtube", post_id: v.id, email, title: clip(v.snippet?.title, 300, `youtube ${v.id} title`),
     url: `https://www.youtube.com/${d <= 180 ? "shorts/" : "watch?v="}${v.id}`, posted_at: v.snippet?.publishedAt, duration_s: d,
     is_short: d <= 180, views: +(st.viewCount ?? 0), likes: st.likeCount != null ? +st.likeCount : null,
     comments: st.commentCount != null ? +st.commentCount : null, removed: false, removed_at: null, updated_at: NOW(), source: "api" };
@@ -116,7 +132,7 @@ async function instagram() {
     await sb.from("client_accounts").update({ followers: bd.followers_count, posts_count: bd.media_count, updated_at: NOW(), source: "api", followers_rounded: false })
       .eq("email", a.email).eq("platform", "instagram");
     const rows = (bd.media?.data || []).map((m: any) => ({ platform: "instagram", post_id: m.id, email: a.email, url: m.permalink,
-      title: (m.caption || "").slice(0, 300), posted_at: m.timestamp, is_short: m.media_product_type === "REELS", views: m.view_count ?? null,
+      title: clip(m.caption, 300, `instagram ${m.id} caption`), posted_at: m.timestamp, is_short: m.media_product_type === "REELS", views: m.view_count ?? null,
       likes: m.like_count ?? null, comments: m.comments_count ?? null, removed: false, updated_at: NOW(), source: "api" }));
     await up("client_posts", rows, "platform,post_id");
     await up("client_post_stats", rows.map(statRow), "platform,post_id,day");
@@ -137,7 +153,7 @@ async function health(platform: string, errs: string[], extra = "") {
 
 Deno.serve(async (req) => {
   if (req.headers.get("x-cron-secret") !== Deno.env.get("CRON_SECRET")) return new Response("forbidden", { status: 403 });
-  DAY = new Date().toISOString().slice(0, 10); UNITS = 0;
+  DAY = new Date().toISOString().slice(0, 10); UNITS = 0; CUT.length = 0;
   const skipAfter = (await req.json().catch(() => ({})))?.skip_after === true;
   const out: any = {};
   try {
@@ -147,7 +163,7 @@ Deno.serve(async (req) => {
     out.after = error ? { error: error.message } : data;
     const ok = !y.errs.length && !error;
     await up("sync_status", [{ name: "perf_sync", ran_at: NOW(), ok, detail: JSON.stringify({ yt: y.posts, yt_units: UNITS, yt_err: y.errs.length,
-      ig: i.posts, ig_err: i.errs[0] ?? null, after: out.after }).slice(0, 300), max_age_min: 450 }], "name");
+      ig: i.posts, ig_err: i.errs[0] ?? null, ...(CUT.length ? { unicode_fixed: CUT.slice(0, 3) } : {}), after: out.after }).slice(0, 300), max_age_min: 450 }], "name");
     return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
   } catch (e) {
     await up("sync_status", [{ name: "perf_sync", ran_at: NOW(), ok: false, detail: String((e as Error).message).slice(0, 300) }], "name").catch(() => {});

@@ -28,6 +28,17 @@ async function googleToken() {
   return (await r.json()).access_token as string;
 }
 
+// 12-09: only the rows an upsert would really change (same as crm_sync.changed_rows). Re-upserting every row every 10 min
+// = 608k pipeline / 343k reply_queue no-op updates, each a realtime event: WAL decoding was the #1 DB cost and every open
+// CRM tab re-read. Timestamps compare as instants (DB "+00:00" vs our "Z"). A failed read (cur null) writes everything.
+const TS = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+const sameVal = (a: any, b: any) => a === b || (typeof a === "string" && typeof b === "string" && TS.test(a) && TS.test(b) && Date.parse(a) === Date.parse(b));
+function changed<T extends Record<string, any>>(rows: T[], cur: any[] | null, key: string, skip: string): T[] {
+  if (!cur) return rows;
+  const have = new Map(cur.map(c => [c[key], c]));
+  return rows.filter(r => { const c = have.get(r[key]); return !c || Object.keys(r).some(k => k !== skip && !sameVal(r[k], c[k])); });
+}
+
 async function samples() {
   const tok = await googleToken();
   const r = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${Deno.env.get("TEAM_SHEET_ID")}/values/${encodeURIComponent("Samples!A:Q")}`,
@@ -40,8 +51,10 @@ async function samples() {
     inbox: r["Inbox"] || null, status: r["Status"] || null, yes_at: when(r["Yes at"]), due_at: when(r["Due at"]), delivered_at: when(r["Delivered at"]),
     last_reply_at: when(r["Last reply at"]), next_action: r["Next action"] || null, next_action_at: when(r["Next action at"]), paid: r["Paid at"] || null,
     drive_link: r["Drive link"] || null, notes: r["Notes"] || null, builder: r["Builder"] || null, updated_at: now }));
-  for (let i = 0; i < pipe.length; i += 200) {
-    const { error } = await sb.from("pipeline").upsert(pipe.slice(i, i + 200), { onConflict: "email" });
+  const { data: curPipe } = pipe.length ? await sb.from("pipeline").select(Object.keys(pipe[0]).join(",")) : { data: null };
+  const todo = changed(pipe, curPipe as any[] | null, "email", "updated_at");      // updated_at moves only when a lead changed
+  for (let i = 0; i < todo.length; i += 200) {
+    const { error } = await sb.from("pipeline").upsert(todo.slice(i, i + 200), { onConflict: "email" });
     if (error) throw new Error("pipeline " + error.message);
   }
   return pipe.length;
@@ -123,7 +136,7 @@ async function replies(pipeEmails: Set<string>) {
   const ours: Record<string, string> = {};
   for (const e of sent) { const l = (e.lead || "").toLowerCase(); if (l && (ours[l] || "") < e.timestamp_email) ours[l] = e.timestamp_email; }
   // what we already knew (Mac sync pages ALL sent mail; this run only sees ~600 newest sent = a few hours at our volume)
-  const { data: prevRows } = await sb.from("reply_queue").select("lead_email,received_at,answered,blocklisted");
+  const { data: prevRows } = await sb.from("reply_queue").select("lead_email,inbox,received_at,kind,answered,blocklisted,snippet");
   const prev: Record<string, any> = Object.fromEntries((prevRows || []).map(r => [r.lead_email, r]));
   const seen = new Set<string>(), queue: any[] = [];
   for (const e of rec) {                                              // newest first
@@ -144,7 +157,8 @@ async function replies(pipeEmails: Set<string>) {
       if ((d.items || []).some((m: any) => (m.from_address_email || "").toLowerCase() !== q.lead_email && m.timestamp_email > q.received_at)) q.answered = true;
     } catch (_) { break; }
   }
-  if (queue.length) await sb.from("reply_queue").upsert(queue, { onConflict: "lead_email" });
+  const todo = changed(queue, prevRows, "lead_email", "synced_at");                // 12-09: unchanged rows are not rewritten
+  if (todo.length) await sb.from("reply_queue").upsert(todo, { onConflict: "lead_email" });
   await sb.from("reply_queue").delete().lt("received_at", new Date(Date.now() - 7 * 864e5).toISOString());
   const th = [...rec.map(m => [m, "in"]), ...sent.map(m => [m, "out"])].filter(([m]) => pipeEmails.has((m.lead || "").toLowerCase()) && m.id)
     .map(([m, dir]) => ({ msg_id: m.id, lead_email: (m.lead || "").toLowerCase(), at: m.timestamp_email, direction: dir, inbox: m.eaccount,
