@@ -5,7 +5,8 @@
 //  3. Answer 200 at once; then, in the background, fetch that ONE lead's latest emails from Instantly and refresh
 //     reply_queue + threads with the same rules as ops-sync (same keys, so ops-sync's 10-min run never duplicates).
 //     The existing reply_queue trigger turns a real reply into a CRM event (bell + Slack).
-//  If anything fails (rate limit, bad payload) the row keeps the error and ops-sync picks the reply up within 10 min.
+//  If anything fails the row keeps the error. Timeouts / 5xx are retried with backoff (12-19, max 5 tries); ops-sync's
+//  10-min run picks the reply up in any case.
 // Deploy with --no-verify-jwt (Instantly can't send a Supabase JWT); the secret check replaces it.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.4";
 import { AUTO, HUMAN, YES, bodyOf, snippet, fullText } from "../_shared/instantly_mail.ts";
@@ -79,16 +80,37 @@ async function refreshLead(lead: string) {
   return out;
 }
 
-async function handleEvent(id: number, type: string, lead: string) {
+// 12-19 (Hub, Simas's CRM tab): a timeout / 5xx / network error is TRANSIENT: the row stays unprocessed and is retried
+// with backoff (1, 2, 4, 8 min; at most 5 tries in all) by sweep(), which runs on every incoming webhook call.
+// Real errors (bad data, a failed DB write) are final as before. ops-sync's 10-min run stays the safety net.
+const TRANSIENT = /timed out|timeout|Instantly (429|5\d\d)|error sending request|connection|network|fetch failed/i;
+const MAX_TRIES = 5;
+async function handleEvent(id: number, type: string, lead: string, tries = 0) {
   let result = "", error: string | null = null;
   try {
     result = type === "email_bounced" ? "recorded (bounce)" : await refreshLead(lead);
   } catch (e) {
-    error = String(e).slice(0, 300);                     // ops-sync covers it within 10 min
+    error = String(e).slice(0, 300);
   }
-  await sb.from("webhook_inbox").update({ processed_at: new Date().toISOString(), result, error }).eq("id", id);
-  await sb.from("sync_status").upsert({ name: "instantly_webhook", ran_at: new Date().toISOString(), ok: !error,
-                                        detail: `${type} ${lead}: ${error || result}`.slice(0, 200) });
+  const n = tries + 1, retry = !!error && TRANSIENT.test(error) && n < MAX_TRIES;
+  await sb.from("webhook_inbox").update(retry
+    ? { processed_at: null, result, error, tries: n, retry_after: new Date(Date.now() + 60000 * 2 ** tries).toISOString() }
+    : { processed_at: new Date().toISOString(), result, error, tries: n, retry_after: null }).eq("id", id);
+  await sb.from("sync_status").upsert({ name: "instantly_webhook", ran_at: new Date().toISOString(), ok: !error || retry,
+                                        detail: `${type} ${lead}: ${retry ? `WARN retry ${n}/${MAX_TRIES - 1} after: ` : ""}${error || result}`.slice(0, 200) });
+}
+// Retry due rows (transient error, under MAX_TRIES, last 48 h). Claim each row first (push retry_after 5 min) so two
+// overlapping calls rarely pick the same row; a double run is harmless anyway (both writes are upserts on the same keys).
+async function sweep() {
+  const now = new Date().toISOString();
+  const { data } = await sb.from("webhook_inbox").select("id,event_type,lead_email,tries")
+    .is("processed_at", null).not("retry_after", "is", null).lte("retry_after", now).lt("tries", MAX_TRIES)
+    .gte("received_at", new Date(Date.now() - 48 * 3600e3).toISOString()).order("retry_after").limit(5);
+  for (const r of data || []) {
+    const { data: got } = await sb.from("webhook_inbox").update({ retry_after: new Date(Date.now() + 300e3).toISOString() })
+      .eq("id", r.id).lte("retry_after", now).select("id").maybeSingle();
+    if (got) await handleEvent(r.id, r.event_type, r.lead_email, r.tries || 0);
+  }
 }
 
 Deno.serve(async (req) => {
@@ -107,6 +129,8 @@ Deno.serve(async (req) => {
     if (error.code === "23505") return new Response("duplicate", { status: 200 });   // already received: ack, do nothing
     return new Response("store failed", { status: 500 });                            // Instantly retries; ops-sync covers
   }
+  // @ts-ignore EdgeRuntime exists in Supabase Edge Functions
+  EdgeRuntime.waitUntil(sweep().catch(() => {}));      // 12-19: retry due transient failures on every call
   if (!HANDLED.has(type) || !lead.includes("@")) {
     await sb.from("webhook_inbox").update({ processed_at: new Date().toISOString(), result: "ignored (type or lead)" }).eq("id", data!.id);
     return new Response("ignored", { status: 200 });
